@@ -17,11 +17,17 @@
 from __future__ import annotations
 
 import logging
+import random
 import re
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
 logger = logging.getLogger(__name__)
+
+
+def _rnd_id() -> int:
+    """Случайный random_id — защита от дублей сообщений (ошибка 14 VK API)."""
+    return random.randint(1, 2**31 - 1)
 
 
 @dataclass(slots=True)
@@ -43,8 +49,14 @@ CommandHandler = Callable[[CommandContext], Any]
 
 
 class Router:
-    def __init__(self, prefixes: tuple[str, ...] = ("лл",)):
+    def __init__(
+        self,
+        prefixes: tuple[str, ...] = ("лл",),
+        dm_prefixes: tuple[str, ...] | None = None,
+    ):
         self.prefixes = prefixes
+        # Префиксы для личных сообщений (по умолчанию команды работают без префикса)
+        self.dm_prefixes = dm_prefixes if dm_prefixes is not None else ("",)
         self._commands: dict[str, CommandHandler] = {}
         self._aliases: dict[str, str] = {}
         self._button_handlers: dict[str, CommandHandler] = {}
@@ -93,35 +105,56 @@ class Router:
     # Диспетчеризация
     # ------------------------------------------------------------------
 
-    def extract_command(self, text: str) -> tuple[Optional[str], str]:
+    def _match_known(self, rest: str) -> Optional[tuple[str, str]]:
+        """Ищет известную команду (самый длинный матч) в тексте после префикса."""
+        if not rest:
+            return None
+        rest_lower = rest.lower()
+        candidates = list(self._commands.keys()) + list(self._aliases.keys())
+        candidates.sort(key=len, reverse=True)
+        for cand in candidates:
+            if rest_lower == cand or rest_lower.startswith(cand + " "):
+                args = rest[len(cand):].strip()
+                return cand, args
+        return None
+
+    def extract_command(
+        self,
+        text: str,
+        is_chat: bool = False,
+    ) -> tuple[Optional[str], str]:
         """
         Возвращает (command, args) или (None, "") если это не команда.
         Поддерживает многословные команды (самый длинный матч).
+
+        В беседах команды распознаются только с префиксом (например «лл»).
+        В ЛС дополнительно поддерживаются dm_prefixes — по умолчанию команды
+        работают и без префикса («меню», «заявка» и т.д.).
         """
         if not text:
             return None, ""
 
         stripped = text.strip()
         lowered = stripped.lower()
-        for prefix in self.prefixes:
-            if lowered.startswith(prefix.lower()):
-                rest = stripped[len(prefix):].strip()
-                if not rest:
-                    return None, ""
-                rest_lower = rest.lower()
-                # Собираем все возможные имена команд (основные + алиасы)
-                candidates = list(self._commands.keys()) + list(self._aliases.keys())
-                # Сортируем по длине убыв., чтобы сначала матчить длинные
-                candidates.sort(key=len, reverse=True)
-                for cand in candidates:
-                    if rest_lower == cand or rest_lower.startswith(cand + " "):
-                        args = rest[len(cand):].strip()
-                        return cand, args
-                # Fallback: первое слово
+        prefixes = self.prefixes if is_chat else tuple(self.prefixes) + tuple(self.dm_prefixes)
+        for prefix in prefixes:
+            p = prefix.lower()
+            if not lowered.startswith(p):
+                continue
+            rest = stripped[len(prefix):].strip()
+            if not rest:
+                return None, ""
+            known = self._match_known(rest)
+            if known:
+                return known
+            if p:
+                # Префикс есть, но команда неизвестна — fallback на первое слово
                 parts = rest.split(maxsplit=1)
                 cmd = parts[0].lower()
                 args = parts[1] if len(parts) > 1 else ""
                 return cmd, args
+            # ЛС без префикса: обычный текст, а не команда
+            return None, ""
         return None, ""
 
     def resolve(self, raw_command: str) -> Optional[CommandHandler]:
@@ -144,12 +177,27 @@ class Router:
         Пытается обработать сообщение как команду.
         Возвращает True, если команда была найдена и вызвана.
         """
-        cmd_name, args = self.extract_command(text)
+        cmd_name, args = self.extract_command(text, is_chat=peer_id > 2_000_000_000)
         if cmd_name is None:
             return False
 
         handler = self.resolve(cmd_name)
         if handler is None:
+            # В ЛС подсказываем, что команда неизвестна (в беседе — молчим,
+            # чтобы не мешать обычному общению)
+            if peer_id < 2_000_000_000:
+                try:
+                    vk.messages.send(
+                        peer_id=peer_id,
+                        random_id=_rnd_id(),
+                        message=(
+                            f"Неизвестная команда: {cmd_name}.\n"
+                            "Напиши «меню» или «помощь», чтобы увидеть список команд."
+                        ),
+                        disable_mentions=True,
+                    )
+                except Exception:
+                    pass
             return False
 
         # Проверка прав доступа
@@ -162,7 +210,7 @@ class Router:
                 try:
                     vk.messages.send(
                         peer_id=peer_id,
-                        random_id=0,
+                        random_id=_rnd_id(),
                         message="⛔ Команда доступна только создателю.",
                         disable_mentions=True,
                     )
@@ -173,7 +221,7 @@ class Router:
                 try:
                     vk.messages.send(
                         peer_id=peer_id,
-                        random_id=0,
+                        random_id=_rnd_id(),
                         message="⛔ Недостаточно прав для этой команды.",
                         disable_mentions=True,
                     )
@@ -203,7 +251,7 @@ class Router:
             try:
                 vk.messages.send(
                     peer_id=peer_id,
-                    random_id=0,
+                    random_id=_rnd_id(),
                     message="⚠️ Произошла ошибка при выполнении команды. Администраторы уже уведомлены.",
                     disable_mentions=True,
                 )

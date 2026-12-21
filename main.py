@@ -1,5 +1,6 @@
 import json
 import logging
+import random
 import re
 import sys
 from pathlib import Path
@@ -17,6 +18,7 @@ from bot.core.database import (
     ensure_chat,
     add_message_count,
     is_banned,
+    is_twink,
     user_exists,
     create_user,
     get_welcome_data,
@@ -24,12 +26,17 @@ from bot.core.database import (
 )
 from bot.core.logging_setup import setup_logging
 from bot.core.router import router
-from bot.utils.vk_helpers import get_user_name, send_message, user_mention
+from bot.utils.vk_helpers import get_user_name, user_mention
 import bot.handlers  # noqa: F401 — регистрация команд
 
 logger = logging.getLogger("main")
 _processed = set()
 MAX_PROCESSED = 2000
+
+
+def _rnd_id() -> int:
+    """Случайный random_id — защита от дублей (ошибка 14 в VK API)."""
+    return random.randint(1, 2**31 - 1)
 
 
 
@@ -51,7 +58,7 @@ def send_welcome(vk, peer_id: int, user_id: int) -> None:
             .replace("{profile}", f"https://vk.com/id{user_id}")
         )
         text = re.sub(r"\(user\)", lambda _m: mention, text, flags=re.IGNORECASE)
-    args = {"peer_id": peer_id, "random_id": 0, "message": text}
+    args = {"peer_id": peer_id, "random_id": _rnd_id(), "message": text}
     if photo:
         args["attachment"] = photo
     try:
@@ -74,9 +81,39 @@ def main():
     except Exception as e:
         logger.warning("Ошибка синхронизации закрепов: %s", e)
 
-    lp = VkBotLongPoll(vk_session, settings.group_id)
+    import signal
+    import time
 
+    _stop = {"flag": False}
+
+    def _on_sig(*_a):
+        _stop["flag"] = True
+
+    for sig_name in ("SIGINT", "SIGTERM"):
+        sig = getattr(signal, sig_name, None)
+        if sig is not None:
+            try:
+                signal.signal(sig, _on_sig)
+            except Exception:
+                pass
+
+    while not _stop["flag"]:
+        try:
+            lp = VkBotLongPoll(vk_session, settings.group_id)
+            _listen_events(lp, vk, _stop)
+        except KeyboardInterrupt:
+            break
+        except Exception as e:
+            logger.error("Longpoll упал: %s. Переподключение через 5 сек…", e)
+            time.sleep(5)
+
+    logger.info("Бот остановлен.")
+
+
+def _listen_events(lp, vk, stop: dict) -> None:
     for event in lp.listen():
+        if stop.get("flag"):
+            return
         try:
             event_id = getattr(event, "event_id", None)
             if event_id is not None:
@@ -147,11 +184,10 @@ def main():
                         is_admin = AdminService().is_admin(left_id, peer) or left_id == settings.creator_id
                     except Exception:
                         pass
-                    is_tw = False
                     try:
-                        is_tw = bool(db_is_twink(left_id)) if False else __import__("bot.core.database", fromlist=["is_twink"]).is_twink(left_id)
+                        is_tw = bool(is_twink(left_id))
                     except Exception:
-                        pass
+                        is_tw = False
                     if not is_admin and not is_tw:
                         try:
                             vk.messages.removeChatUser(chat_id=peer - 2000000000, user_id=left_id)
@@ -160,7 +196,7 @@ def main():
                         try:
                             vk.messages.send(
                                 peer_id=peer,
-                                random_id=0,
+                                random_id=_rnd_id(),
                                 message="Империи нужны воистину верные люди.",
                                 disable_mentions=True,
                             )
@@ -181,7 +217,7 @@ def main():
                                 vk.messages.removeChatUser(chat_id=peer - 2000000000, user_id=uid)
                                 vk.messages.send(
                                     peer_id=peer,
-                                    random_id=0,
+                                    random_id=_rnd_id(),
                                     message="Забаненный пользователь был исключён.",
                                     disable_mentions=True,
                                 )

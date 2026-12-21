@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import logging
+import random
 import re
 from datetime import datetime
 
@@ -131,7 +132,7 @@ def send_to_review(vk, user_id: int, answers: list):
     try:
         result = vk.messages.send(
             peer_id=settings.applications_peer_id,
-            random_id=0,
+            random_id=random.randint(1, 2**31 - 1),
             message=text,
             keyboard=json.dumps(application_review_keyboard(user_id), ensure_ascii=False),
             disable_mentions=True,
@@ -161,13 +162,37 @@ def process_application_text(vk, user_id: int, peer_id: int, text: str) -> bool:
     text = (text or "").strip()
     low = text.lower()
 
-    if low in ("отмена", "лл отмена", "отменить"):
+    if low in ("отмена", "лл отмена", "ллотмена", "отменить"):
         db.delete_application(user_id)
         send_message(vk, user_id, "Заявка отменена. Можно начать заново: `лл заявка`.")
         return True
 
     if state in ("await_chat", "await_role"):
-        send_message(vk, user_id, "Пожалуйста, воспользуйся кнопками выше, чтобы выбрать беседу или роль.")
+        # Разрешаем числовой ответ вместо кнопок (кнопки могут не работать/устареть)
+        t = text.strip().lower().replace("лл", "").strip()
+        if state == "await_chat" and t.isdigit():
+            target_peer = int(t)
+            allowed = set(settings.main_chats) | {settings.anarchy_chat, settings.casino_chat}
+            if target_peer in allowed:
+                db.set_application(user_id, "await_role", 0, [str(target_peer)])
+                send_message(vk, user_id, "Шаг 2: выбери желаемую роль (числом):\n\n"
+                         "1 — Активист\n2 — Рекрутер\n3 — Администратор\n\n"
+                         "Или нажми кнопку ниже.")
+                return True
+            send_message(vk, user_id, "Не удалось распознать беседу. Напиши номер от 1 до "
+                         f"{len(settings.main_chats)} или воспользуйся кнопками.")
+            return True
+        if state == "await_role" and t.isdigit():
+            role_map = {"1": 2, "2": 3, "3": 4}  # номер -> уровень роли
+            app = _app_dict(db.get_application(user_id))
+            answers = list(app["answers"]) if app else []
+            if len(answers) < 1:
+                answers = ["0"]
+            answers = answers[:1] + [str(role_map[int(t)])]
+            db.set_application(user_id, "in_progress", 0, answers)
+            send_message(vk, user_id, f"Отлично! Ответь на вопросы по порядку.\n\n{_num(1)} {QUESTIONS[0]}")
+            return True
+        send_message(vk, user_id, "Пожалуйста, воспользуйся кнопками выше или напиши номер числом.")
         return True
 
     if not text:
@@ -227,7 +252,7 @@ def cmd_apply(ctx: CommandContext):
 @router.command("отмена")
 def cmd_cancel_app(ctx: CommandContext):
     app = _app_dict(db.get_application(ctx.user_id))
-    if not app or app["state"] not in ("in_progress", "await_chat", "await_role", "await_gif", "await_status"):
+    if not app or app["state"] not in ("in_progress", "await_chat", "await_role"):
         return send_message(ctx.vk, ctx.peer_id, "Нет активной заявки для отмены.")
     db.delete_application(ctx.user_id)
     send_message(ctx.vk, ctx.peer_id, "Отменено. Можно снова написать `лл заявка`.")
