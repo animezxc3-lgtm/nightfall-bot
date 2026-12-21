@@ -343,11 +343,6 @@ def cmd_unadmin(ctx: CommandContext):
     ok, msg = AdminService().remove_rights(target)
     send_message(ctx.vk, ctx.peer_id, f"Снято с {_link(ctx.vk, target)}: {msg}")
     log_to_control(ctx.vk, f"📉 Снятие прав\nАдмин: {_link(ctx.vk, ctx.user_id)}\nПользователь: {_link(ctx.vk, target)}\nРезультат: {msg}")
-    try:
-        from bot.services.pin_service import refresh_after_admin_change
-        refresh_after_admin_change(ctx.vk, global_change=True)
-    except Exception as e:
-        logger.warning("pin refresh: %s", e)
 
 
 @router.command("выдать права", admin_level=6)
@@ -379,11 +374,6 @@ def cmd_give_rights(ctx: CommandContext):
         db.set_global_role(target, level)
         send_message(ctx.vk, ctx.peer_id, f"Назначена глобальная роль «{ROLE_NAMES[level]}» для {_link(ctx.vk, target)}.")
         log_to_control(ctx.vk, f"👑 Выдача глобальной роли\nАдмин: {_link(ctx.vk, ctx.user_id)}\nПользователь: {_link(ctx.vk, target)}\nРоль: {ROLE_NAMES[level]}")
-        try:
-            from bot.services.pin_service import refresh_after_admin_change
-            refresh_after_admin_change(ctx.vk, global_change=True)
-        except Exception as e:
-            logger.warning("pin refresh: %s", e)
         return
     if level >= actor_level and ctx.user_id != settings.creator_id:
         return send_message(ctx.vk, ctx.peer_id, "Нельзя выдавать роль равную или выше собственной.")
@@ -420,11 +410,6 @@ def cmd_give_rights(ctx: CommandContext):
         ctx.vk,
         f"📈 Выдача локальной роли\nАдмин: {_link(ctx.vk, ctx.user_id)}\nПользователь: {_link(ctx.vk, target)}\nРоль: {ROLE_NAMES[level]}\nБеседа: {_chat_title(ctx.vk, target_peer)}",
     )
-    try:
-        from bot.services.pin_service import refresh_after_admin_change
-        refresh_after_admin_change(ctx.vk, peer_id=target_peer, global_change=False)
-    except Exception as e:
-        logger.warning("pin refresh: %s", e)
 
 
 @router.command("чс адм", admin_level=6)
@@ -556,32 +541,42 @@ def cmd_cleanup(ctx: CommandContext):
         return send_message(ctx.vk, ctx.peer_id, "Укажи число сообщений от 30 до 80. Пример: `лл чистка 50`")
     if ctx.peer_id not in settings.main_chats:
         return send_message(ctx.vk, ctx.peer_id, "Чистка доступна только в основных беседах.")
-    # Manual cleanup: kick users with low weekly messages
     from datetime import date, timedelta
     today = date.today()
-    week_start = (today - timedelta(days=today.weekday())).isoformat()
-    kicked = 0
+    if today.weekday() != 6:
+        return send_message(ctx.vk, ctx.peer_id, "Чистка доступна только по воскресеньям.")
+    end_date = today.isoformat()
+    start_date = (today - timedelta(days=6)).isoformat()
     try:
         members = ctx.vk.messages.getConversationMembers(peer_id=ctx.peer_id).get("items", [])
     except Exception as e:
         return send_message(ctx.vk, ctx.peer_id, f"Не удалось получить участников: {e}")
+    checked = kept = kicked = 0
     for item in members:
         uid = int(item.get("member_id", 0))
         if uid <= 0:
             continue
+        checked += 1
         if uid == settings.creator_id or _level(uid, ctx.peer_id) >= 1:
+            kept += 1
             continue
-        msgs = db.get_chat_user_week_messages(ctx.peer_id, uid, week_start, today.isoformat())
-        if msgs < amount:
-            try:
-                ctx.vk.messages.removeChatUser(chat_id=ctx.peer_id - 2000000000, user_id=uid)
-                db.add_kick_event(uid, ctx.peer_id, ctx.user_id)
-                kicked += 1
-            except Exception:
-                pass
-    res = f"Чистка завершена. Исключено: {kicked} (порог {amount} сообщений за неделю)."
+        joined = db.get_chat_join_date(ctx.peer_id, uid)
+        if joined and str(joined)[:10] >= start_date:
+            kept += 1
+            continue
+        msgs = db.get_chat_user_week_messages(ctx.peer_id, uid, start_date, end_date)
+        if msgs >= amount:
+            kept += 1
+            continue
+        try:
+            ctx.vk.messages.removeChatUser(chat_id=ctx.peer_id - 2_000_000_000, user_id=uid)
+            db.add_kick_event(uid, ctx.peer_id, ctx.user_id)
+            kicked += 1
+        except Exception:
+            logger.exception("Не удалось исключить пользователя %s при чистке", uid)
+    res = f"Чистка завершена. Проверено: {checked}, оставлено: {kept}, исключено: {kicked} (порог {amount} сообщений за неделю)."
     send_message(ctx.vk, ctx.peer_id, res)
-    log_to_control(ctx.vk, f"🧹 Чистка\nБеседа: {_chat_title(ctx.vk, ctx.peer_id)}\nАдмин: {_link(ctx.vk, ctx.user_id)}\nРезультат: {res}")
+    log_to_control(ctx.vk, f"🧹 Чистка\\nБеседа: {_chat_title(ctx.vk, ctx.peer_id)}\\nАдмин: {_link(ctx.vk, ctx.user_id)}\\nРезультат: {res}")
 
 
 @router.command("беседа", admin_level=1)
@@ -626,15 +621,16 @@ def cmd_recruit_settings(ctx: CommandContext):
     send_message(ctx.vk, ctx.peer_id, "\n".join(lines))
 
 
-@router.command("обновить закрепы", admin_level=6)
-def cmd_refresh_pins(ctx: CommandContext):
-    from bot.services.pin_service import update_all_pins, update_pin_in_chat
-    if ctx.args and ctx.args.strip().isdigit():
-        peer = int(ctx.args.strip())
-        ok, reason = update_pin_in_chat(ctx.vk, peer)
-        return send_message(ctx.vk, ctx.peer_id, f"Закреп {peer}: {reason}")
+@router.command("установить закреп", admin_level=4)
+def cmd_set_pin(ctx: CommandContext):
+    from bot.services.pin_service import update_pin_in_chat
+    ok, status = update_pin_in_chat(ctx.vk, ctx.peer_id, create_if_missing=True)
+    send_message(ctx.vk, ctx.peer_id, "Закреп обновлён." if ok else f"Не удалось обновить закреп: {status}")
+
+
+@router.command("обновить закрепы", creator_only=True)
+def cmd_update_pins(ctx: CommandContext):
+    from bot.services.pin_service import update_all_pins
     results = update_all_pins(ctx.vk)
-    lines = ["🔄 Обновление закрепов:"]
-    for peer, reason in results:
-        lines.append(f"• {peer}: {reason}")
-    send_message(ctx.vk, ctx.peer_id, "\n".join(lines) if len(lines) < 30 else ("\n".join(lines[:25]) + f"\n... ещё {len(lines)-25}"))
+    success = sum(1 for ok, _ in results.values() if ok)
+    send_message(ctx.vk, ctx.peer_id, f"Синхронизация закрепов завершена: {success}/{len(results)} бесед.")

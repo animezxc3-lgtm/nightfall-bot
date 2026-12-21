@@ -21,6 +21,9 @@ from bot.core.database import (
     create_user,
     get_welcome_data,
     record_chat_join,
+    grant_one_time_coins,
+    coin_grant_chat_scanned,
+    mark_coin_grant_chat_scanned,
 )
 from bot.core.logging_setup import setup_logging
 from bot.core.router import router
@@ -32,6 +35,30 @@ _processed = set()
 MAX_PROCESSED = 2000
 
 
+
+
+def grant_starting_coins_to_chat_members(vk, peer_id: int) -> None:
+    """Однократно начисляет стартовые монеты существующим участникам сети."""
+    if peer_id <= 2_000_000_000 or coin_grant_chat_scanned(peer_id):
+        return
+    try:
+        response = vk.messages.getConversationMembers(peer_id=peer_id)
+        items = response.get("items", [])
+        profiles = response.get("profiles", [])
+        names = {
+            int(profile["id"]): f"{profile.get('first_name', '')} {profile.get('last_name', '')}".strip()
+            for profile in profiles if profile.get("id")
+        }
+        for item in items:
+            uid = int(item.get("member_id", item.get("id", 0)))
+            if uid <= 0:
+                continue
+            if not user_exists(uid):
+                create_user(uid, names.get(uid) or get_user_name(vk, uid))
+            grant_one_time_coins(uid, 100_000)
+        mark_coin_grant_chat_scanned(peer_id)
+    except Exception:
+        logger.exception("Не удалось начислить стартовые монеты в беседе %s", peer_id)
 
 def send_welcome(vk, peer_id: int, user_id: int) -> None:
     """Приветствие при входе в беседу."""
@@ -67,14 +94,20 @@ def main():
 
     vk_session = vk_api.VkApi(token=settings.token)
     vk = vk_session.get_api()
+    lp = VkBotLongPoll(vk_session, settings.group_id)
+    try:
+        from bot.services.admin_service import repair_legacy_local_role_peer_ids
+        moved = repair_legacy_local_role_peer_ids(vk)
+        if moved:
+            logger.info("Исправлено устаревших привязок ролей: %s", moved)
+    except Exception:
+        logger.exception("Не удалось проверить устаревшие ID ролей")
+
     try:
         from bot.services.pin_service import update_all_pins
         update_all_pins(vk)
-        logger.info("Закрепы синхронизированы.")
-    except Exception as e:
-        logger.warning("Ошибка синхронизации закрепов: %s", e)
-
-    lp = VkBotLongPoll(vk_session, settings.group_id)
+    except Exception:
+        logger.exception("Не удалось синхронизировать закрепы при запуске")
 
     for event in lp.listen():
         try:
@@ -124,75 +157,36 @@ def main():
             action = msg.get("action") if isinstance(msg, dict) else getattr(msg, "action", None)
             if action:
                 action_type = action.get("type") if isinstance(action, dict) else getattr(action, "type", None)
-                member_id = (
-                    action.get("member_id")
-                    if isinstance(action, dict)
-                    else getattr(action, "member_id", None)
-                )
-                peer = int(msg.get("peer_id") if isinstance(msg, dict) else msg.peer_id)
-                from_id = int(msg.get("from_id") if isinstance(msg, dict) else msg.from_id)
-
-                # --- Выход из беседы (самоисключение) ---
-                if (
-                    peer > 2_000_000_000
-                    and action_type == "chat_kick_user"
-                    and member_id
-                    and int(member_id) == from_id
-                ):
-                    left_id = int(member_id)
-                    # Админов и твинков не трогаем
-                    is_admin = False
-                    try:
-                        from bot.services.admin_service import AdminService
-                        is_admin = AdminService().is_admin(left_id, peer) or left_id == settings.creator_id
-                    except Exception:
-                        pass
-                    is_tw = False
-                    try:
-                        is_tw = bool(db_is_twink(left_id)) if False else __import__("bot.core.database", fromlist=["is_twink"]).is_twink(left_id)
-                    except Exception:
-                        pass
-                    if not is_admin and not is_tw:
-                        try:
-                            vk.messages.removeChatUser(chat_id=peer - 2000000000, user_id=left_id)
-                        except Exception:
-                            pass
-                        try:
-                            vk.messages.send(
-                                peer_id=peer,
-                                random_id=0,
-                                message="Империи нужны воистину верные люди.",
-                                disable_mentions=True,
-                            )
-                        except Exception:
-                            pass
-                    continue
-
                 if action_type in ("chat_invite_user", "chat_invite_user_by_link"):
+                    member_id = (
+                        action.get("member_id")
+                        if isinstance(action, dict)
+                        else getattr(action, "member_id", None)
+                    )
+                    peer = int(msg.get("peer_id") if isinstance(msg, dict) else msg.peer_id)
+                    if peer > 2_000_000_000 and peer not in settings.all_bot_chats:
+                        continue
                     if member_id and int(member_id) > 0 and peer > 2_000_000_000:
                         uid = int(member_id)
                         if not user_exists(uid):
                             create_user(uid, get_user_name(vk, uid))
                         ensure_chat(peer)
-                        record_chat_join(peer, uid, invited_by=from_id if from_id > 0 else None)
-                        # Забаненных сразу кикаем
-                        if is_banned(uid):
+                        inviter_id = int(msg.get("from_id", 0) if isinstance(msg, dict) else getattr(msg, "from_id", 0))
+                        record_chat_join(peer, uid, invited_by=inviter_id or None)
+                        send_welcome(vk, peer, uid)
+                        if inviter_id > 0:
                             try:
-                                vk.messages.removeChatUser(chat_id=peer - 2000000000, user_id=uid)
-                                vk.messages.send(
-                                    peer_id=peer,
-                                    random_id=0,
-                                    message="Забаненный пользователь был исключён.",
-                                    disable_mentions=True,
-                                )
+                                from bot.services.task_service import event as task_event, notify_task_rewards
+                                awarded = task_event(inviter_id, "invite", amount=1, peer_id=peer)
+                                notify_task_rewards(vk, peer, inviter_id, awarded)
                             except Exception:
-                                pass
-                        else:
-                            send_welcome(vk, peer, uid)
+                                logger.exception("Не удалось обновить задание за приглашение")
                     continue
 
             uid = int(msg["from_id"] if isinstance(msg, dict) else msg.from_id)
             peer = int(msg["peer_id"] if isinstance(msg, dict) else msg.peer_id)
+            if peer > 2_000_000_000 and peer not in settings.all_bot_chats:
+                continue
             text = (msg.get("text") if isinstance(msg, dict) else (msg.text or "") or "").strip()
 
             if uid <= 0 or is_banned(uid):
@@ -203,34 +197,30 @@ def main():
 
             if peer > 2_000_000_000:
                 ensure_chat(peer)
+                grant_starting_coins_to_chat_members(vk, peer)
                 add_message_count(uid, peer)
-
-            # Сбор фото для отчёта по норме (только ЛС)
-            try:
-                from bot.handlers.norm_commands import try_collect_norm_photo
-                if try_collect_norm_photo(uid, peer, msg, vk):
-                    continue
-            except Exception:
-                logger.exception("norm photo collect")
-
-            try:
-                from bot.handlers.internship_commands import try_collect_isp_photo
-                if try_collect_isp_photo(uid, peer, msg, vk):
-                    continue
-            except Exception:
-                logger.exception("isp photo collect")
-
-            # Ответы на заявку (ЛС, без префикса)
-            if text and peer < 2_000_000_000:
                 try:
-                    from bot.handlers.application_commands import process_application_text
-                    if process_application_text(vk, uid, peer, text):
-                        continue
+                    from bot.services.task_service import event as task_event, notify_task_rewards
+                    awarded = task_event(uid, "messages", amount=1, peer_id=peer)
+                    notify_task_rewards(vk, peer, uid, awarded)
                 except Exception:
-                    logger.exception("application text")
+                    logger.exception("Не удалось обновить задания за сообщение")
 
             if text:
                 router.dispatch_text(text, uid, peer, vk, event)
+                if peer <= 2_000_000_000 and not text.lower().startswith("лл"):
+                    try:
+                        from bot.handlers.application_commands import handle_application_dm
+                        if handle_application_dm(type("DMContext", (), {"user_id": uid, "peer_id": peer, "text": text, "vk": vk})()):
+                            continue
+                    except Exception:
+                        logger.exception("Ошибка обработки ответа на заявку")
+                if peer > 2_000_000_000 and not text.lower().startswith("лл"):
+                    try:
+                        from bot.services.reaction_service import maybe_react
+                        maybe_react(text, peer, vk)
+                    except Exception:
+                        logger.exception("Ошибка автоматической реакции")
 
         except Exception:
             logger.exception("Ошибка в цикле")

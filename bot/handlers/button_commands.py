@@ -72,16 +72,9 @@ def btn_menu_relationships(ctx: CommandContext):
         "▪ лл <развод>\n\n"
         "👶 Команды для детей\n"
         "▪ лл <покинуть семью>\n\n"
-        "🔥 Команды для второй половинки\n"
-        "▪ лл <подрочить>\n"
-        "▪ лл <секс>\n"
         "▪ лл <разбудить>\n"
         "▪ лл <уснуть>\n"
         "▪ лл <принять душ>\n"
-        "▪ лл <футджоб>\n"
-        "▪ лл <минет>\n"
-        "▪ лл <куни>\n"
-        "▪ лл <69>"
     )
     _edit_or_send(ctx, text, back_to_menu_keyboard())
 
@@ -100,13 +93,10 @@ def btn_menu_rp(ctx: CommandContext):
         "лл пнуть @user\n"
         "лл положить в дурку @user\n"
         "лл застрелить @user\n"
-        "лл посадить на бутылку @user\n"
         "лл уснуть [@user]\n"
         "лл разбудить @user\n"
         "лл накормить @user\n"
-        "лл подарить @user\n"
-        "лл курить [@user]\n"
-        "лл пиво [@user]"
+        "лл подарить @user"
     )
     _edit_or_send(ctx, text, back_to_menu_keyboard())
 

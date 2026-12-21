@@ -39,10 +39,6 @@ def get_db() -> sqlite3.Connection:
     return _connect()
 
 def migrate_database():
-    ensure_admin_appointed_column()
-    _migrate_body()
-
-def _migrate_body():
     with db_cursor(commit=True) as (_, cur):
         script = """
         CREATE TABLE IF NOT EXISTS users (
@@ -61,7 +57,7 @@ def _migrate_body():
         CREATE TABLE IF NOT EXISTS relationships (user_id INTEGER PRIMARY KEY, partner_id INTEGER, married INTEGER DEFAULT 0, family_surname TEXT DEFAULT '', relationship_since TEXT);
         CREATE TABLE IF NOT EXISTS warning_events (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, peer_id INTEGER, is_admin_warning INTEGER DEFAULT 0, created_at TEXT);
         CREATE TABLE IF NOT EXISTS kick_events (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, peer_id INTEGER, kicked_by INTEGER, created_at TEXT);
-        CREATE TABLE IF NOT EXISTS admin_chat_rights (peer_id INTEGER, user_id INTEGER, level INTEGER, appointed_at TEXT, PRIMARY KEY (peer_id, user_id));
+        CREATE TABLE IF NOT EXISTS admin_chat_rights (peer_id INTEGER, user_id INTEGER, level INTEGER, PRIMARY KEY (peer_id, user_id));
         CREATE TABLE IF NOT EXISTS global_roles (user_id INTEGER PRIMARY KEY, level INTEGER);
         CREATE TABLE IF NOT EXISTS chat_members (peer_id INTEGER, user_id INTEGER, first_join_at TEXT, invited_by INTEGER, PRIMARY KEY(peer_id, user_id));
         CREATE TABLE IF NOT EXISTS twinks (twink_id INTEGER PRIMARY KEY, owner_id INTEGER, added_at TEXT);
@@ -81,7 +77,27 @@ def _migrate_body():
         CREATE TABLE IF NOT EXISTS one_time_coin_grants (user_id INTEGER PRIMARY KEY, amount INTEGER, granted_at TEXT);
         CREATE TABLE IF NOT EXISTS coin_grant_scanned_chats (peer_id INTEGER PRIMARY KEY, scanned_at TEXT);
 
-                CREATE TABLE IF NOT EXISTS internship_reports (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, peer_id INTEGER, report_text TEXT, status TEXT DEFAULT 'pending', created_at TEXT, reviewed_by INTEGER, reviewed_at TEXT);
+        CREATE TABLE IF NOT EXISTS daily_task_slots (
+            user_id INTEGER PRIMARY KEY,
+            extra_slots INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS daily_task_instances (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            task_date TEXT NOT NULL,
+            scope_peer_id INTEGER NOT NULL DEFAULT 0,
+            task_id TEXT NOT NULL,
+            title TEXT NOT NULL,
+            description TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            goal INTEGER NOT NULL,
+            coins INTEGER NOT NULL DEFAULT 0,
+            power INTEGER NOT NULL DEFAULT 0,
+            gems INTEGER NOT NULL DEFAULT 0,
+            progress INTEGER NOT NULL DEFAULT 0,
+            status TEXT NOT NULL DEFAULT 'active',
+            UNIQUE(user_id, task_date, scope_peer_id, task_id)
+        );
         CREATE TABLE IF NOT EXISTS admin_blacklist (user_id INTEGER PRIMARY KEY, added_by INTEGER, added_at TEXT);
         CREATE TABLE IF NOT EXISTS admin_weekly_stats (user_id INTEGER NOT NULL, week_key TEXT NOT NULL, messages INTEGER DEFAULT 0, invites INTEGER DEFAULT 0, reports INTEGER DEFAULT 0, gems_awarded INTEGER DEFAULT 0, PRIMARY KEY(user_id, week_key));
         CREATE TABLE IF NOT EXISTS power_message_rewards (user_id INTEGER PRIMARY KEY, claimed_thresholds INTEGER DEFAULT 0);
@@ -93,6 +109,62 @@ def _migrate_body():
                     cur.execute(stmt)
                 except Exception as e:
                     logger.warning("Миграция: пропуск statement: %s (%s)", stmt[:60], e)
+
+        # CREATE TABLE IF NOT EXISTS не добавляет новые поля в существующие БД.
+        # Этот блок сохраняет совместимость с базой старой версии проекта.
+        required_columns = {
+            "users": {
+                "work_days": "INTEGER DEFAULT 0",
+                "role": "TEXT DEFAULT 'Участник'",
+                "rights": "TEXT DEFAULT 'Участник'",
+                "family_surname": "TEXT DEFAULT ''",
+                "custom_role": "TEXT DEFAULT ''",
+                "job_migrated_v2": "INTEGER DEFAULT 0",
+                "job_migrated_v3": "INTEGER DEFAULT 0",
+            },
+            "chat_settings": {
+                "cleanup_enabled": "INTEGER DEFAULT 0",
+                "casino_enabled": "INTEGER DEFAULT 1",
+                "mute_enabled": "INTEGER DEFAULT 0",
+                "duel_enabled": "INTEGER DEFAULT 1",
+                "broadcast_enabled": "INTEGER DEFAULT 0",
+            },
+            "warning_events": {
+                "peer_id": "INTEGER",
+                "is_admin_warning": "INTEGER DEFAULT 0",
+                "created_at": "TEXT",
+            },
+            "chat_pins": {
+                "conversation_message_id": "INTEGER",
+                "message_id": "INTEGER",
+                "updated_at": "TEXT DEFAULT ''",
+            },
+            "relationships": {
+                "partner_id": "INTEGER",
+                "married": "INTEGER DEFAULT 0",
+                "family_surname": "TEXT DEFAULT ''",
+                "relationship_since": "TEXT",
+            },
+        }
+        for table_name, columns in required_columns.items():
+            existing = {row[1] for row in cur.execute(f"PRAGMA table_info({table_name})").fetchall()}
+            for column_name, column_type in columns.items():
+                if column_name not in existing:
+                    cur.execute(f"ALTER TABLE {table_name} ADD COLUMN {column_name} {column_type}")
+
+        cur.execute("CREATE TABLE IF NOT EXISTS hidden_chats (peer_id INTEGER PRIMARY KEY)")
+        cur.execute("""CREATE TABLE IF NOT EXISTS chat_weekly_message_totals (
+            peer_id INTEGER NOT NULL, week_start TEXT NOT NULL, user_id INTEGER NOT NULL,
+            count INTEGER DEFAULT 0, PRIMARY KEY(peer_id, week_start, user_id))""")
+        cur.execute("""CREATE TABLE IF NOT EXISTS weekly_tasks (
+            user_id INTEGER PRIMARY KEY, week_key TEXT NOT NULL, task1_json TEXT NOT NULL,
+            task2_json TEXT NOT NULL, completed1 INTEGER DEFAULT 0, completed2 INTEGER DEFAULT 0,
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)""")
+        cur.execute("""CREATE TABLE IF NOT EXISTS task_progress (
+            user_id INTEGER NOT NULL, week_key TEXT NOT NULL, task_id TEXT NOT NULL,
+            progress INTEGER DEFAULT 0, PRIMARY KEY(user_id, week_key, task_id))""")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_daily_task_user_date ON daily_task_instances(user_id, task_date, status)")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_daily_task_scope ON daily_task_instances(user_id, scope_peer_id, task_date)")
 
 
 # --- Пользователи и ресурсы ---
@@ -118,6 +190,18 @@ def update_coins(user_id: int, delta: int) -> bool:
             return cur.rowcount == 1
         cur.execute("UPDATE users SET coins=COALESCE(coins,0)+? WHERE user_id=?", (delta, user_id))
         return True
+
+
+def debit_gems(user_id: int, amount: int) -> bool:
+    amount = int(amount)
+    if amount < 0:
+        raise ValueError("amount must be non-negative")
+    with db_cursor(commit=True) as (_, cur):
+        cur.execute(
+            "UPDATE users SET soul_gems=COALESCE(soul_gems,0)-? WHERE user_id=? AND COALESCE(soul_gems,0)>=?",
+            (amount, user_id, amount),
+        )
+        return cur.rowcount == 1
 
 def update_power(user_id: int, delta: int):
     with db_cursor(commit=True) as (_, cur): cur.execute("UPDATE users SET power=COALESCE(power,0)+? WHERE user_id=?", (delta, user_id))
@@ -145,19 +229,8 @@ def get_admin_level_for_chat(peer_id: int, user_id: int) -> int:
 
 def set_admin_level(peer_id: int, user_id: int, level: int):
     with db_cursor(commit=True) as (_, cur):
-        if level <= 0:
-            cur.execute("DELETE FROM admin_chat_rights WHERE peer_id=? AND user_id=?", (peer_id, user_id))
-        else:
-            now = datetime.now().isoformat()
-            # appointed_at обновляем только если роли не было или level изменился
-            cur.execute(
-                "INSERT INTO admin_chat_rights (peer_id, user_id, level, appointed_at) VALUES (?, ?, ?, ?) "
-                "ON CONFLICT(peer_id, user_id) DO UPDATE SET "
-                "appointed_at=CASE WHEN admin_chat_rights.level!=excluded.level OR admin_chat_rights.appointed_at IS NULL "
-                "THEN excluded.appointed_at ELSE admin_chat_rights.appointed_at END, "
-                "level=excluded.level",
-                (peer_id, user_id, level, now),
-            )
+        if level <= 0: cur.execute("DELETE FROM admin_chat_rights WHERE peer_id=? AND user_id=?", (peer_id, user_id))
+        else: cur.execute("INSERT INTO admin_chat_rights (peer_id, user_id, level) VALUES (?, ?, ?) ON CONFLICT(peer_id, user_id) DO UPDATE SET level=excluded.level", (peer_id, user_id, level))
 
 def get_global_role(user_id: int) -> int:
     with db_cursor() as (_, cur):
@@ -207,7 +280,10 @@ def clear_warnings(user_id: int, peer_id: int, is_admin: bool = True):
     flag = 1 if is_admin else 0
     field = "admin_warnings" if is_admin else "warnings"
     with db_cursor(commit=True) as (_, cur):
-        cur.execute("DELETE FROM warning_events WHERE user_id=? AND peer_id=? AND is_admin_warning=?", (user_id, peer_id, flag))
+        if peer_id is None:
+            cur.execute("DELETE FROM warning_events WHERE user_id=? AND is_admin_warning=?", (user_id, flag))
+        else:
+            cur.execute("DELETE FROM warning_events WHERE user_id=? AND peer_id=? AND is_admin_warning=?", (user_id, peer_id, flag))
         cur.execute(f"UPDATE users SET {field}=0 WHERE user_id=?", (user_id,))
 
 def add_kick_event(user_id: int, peer_id: int, kicked_by: int):
@@ -257,7 +333,7 @@ def create_norm_report(user_id: int, text: str) -> int:
 
 def get_norm_report(report_id: int) -> Optional[sqlite3.Row]:
     with db_cursor() as (_, cur):
-        cur.execute("SELECT id, user_id, report_text, status, reviewed_by, reviewed_at, created_at FROM norm_reports WHERE id=?", (report_id,))
+        cur.execute("SELECT user_id, report_text, status FROM norm_reports WHERE id=?", (report_id,))
         return cur.fetchone()
 
 def update_norm_status(report_id: int, status: str, reviewer_id: int):
@@ -317,15 +393,44 @@ def mark_coin_grant_chat_scanned(peer_id: int):
         cur.execute("INSERT OR IGNORE INTO coin_grant_scanned_chats (peer_id) VALUES (?)", (peer_id,))
 
 # --- ЗАЯВКИ ---
-def get_application(user_id: int) -> Optional[sqlite3.Row]:
+def get_application(user_id: int) -> Optional[dict]:
     with db_cursor() as (_, cur):
         cur.execute("SELECT * FROM applications WHERE user_id=?", (user_id,))
-        return cur.fetchone()
+        row = cur.fetchone()
+        if not row:
+            return None
+        result = dict(row)
+        try:
+            result["answers"] = json.loads(result.get("answers") or "[]")
+        except (TypeError, ValueError):
+            result["answers"] = []
+        return result
 
 def set_application(user_id: int, state: str, step: int, answers: list, review_peer_id: Optional[int] = None, review_msg_id: Optional[int] = None):
     now = datetime.now().isoformat()
     with db_cursor(commit=True) as (_, cur):
         cur.execute("INSERT INTO applications (user_id, state, current_step, answers, review_peer_id, review_msg_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(user_id) DO UPDATE SET state=excluded.state, current_step=excluded.current_step, answers=excluded.answers, review_peer_id=excluded.review_peer_id, review_msg_id=excluded.review_msg_id, updated_at=excluded.updated_at", (user_id, state, step, json.dumps(answers, ensure_ascii=False), review_peer_id, review_msg_id, now, now))
+
+
+def get_application_cooldown(user_id: int) -> Optional[datetime]:
+    with db_cursor() as (_, cur):
+        cur.execute("SELECT until_ts FROM application_cooldowns WHERE user_id=?", (user_id,))
+        row = cur.fetchone()
+        if not row or not row["until_ts"]:
+            return None
+        try:
+            return datetime.fromisoformat(str(row["until_ts"]))
+        except ValueError:
+            return None
+
+def set_application_cooldown(user_id: int, days: int = 3):
+    until_ts = (datetime.now() + timedelta(days=int(days))).isoformat(timespec="seconds")
+    with db_cursor(commit=True) as (_, cur):
+        cur.execute(
+            "INSERT INTO application_cooldowns(user_id, until_ts) VALUES(?,?) "
+            "ON CONFLICT(user_id) DO UPDATE SET until_ts=excluded.until_ts",
+            (user_id, until_ts),
+        )
 
 def delete_application(user_id: int):
     with db_cursor(commit=True) as (_, cur): cur.execute("DELETE FROM applications WHERE user_id=?", (user_id,))
@@ -339,6 +444,21 @@ def get_chat_pin(peer_id: int) -> Optional[sqlite3.Row]:
 def set_chat_pin(peer_id: int, cmid: Optional[int], mid: Optional[int]):
     with db_cursor(commit=True) as (_, cur):
         cur.execute("INSERT INTO chat_pins (peer_id, conversation_message_id, message_id, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(peer_id) DO UPDATE SET conversation_message_id=COALESCE(excluded.conversation_message_id, chat_pins.conversation_message_id), message_id=COALESCE(excluded.message_id, chat_pins.message_id), updated_at=excluded.updated_at", (peer_id, cmid, mid, datetime.now().isoformat()))
+
+
+def reset_chat_pin_cmid(peer_id: int):
+    with db_cursor(commit=True) as (_, cur):
+        cur.execute("UPDATE chat_pins SET conversation_message_id=NULL, message_id=NULL, updated_at=? WHERE peer_id=?", (datetime.now().isoformat(), peer_id))
+
+def is_chat_hidden(peer_id: int) -> bool:
+    # Hidden-chat support is optional; older databases may not contain the table.
+    with db_cursor() as (_, cur):
+        exists = cur.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='hidden_chats'").fetchone()
+        if not exists:
+            return False
+        row = cur.execute("SELECT 1 FROM hidden_chats WHERE peer_id=?", (peer_id,)).fetchone()
+        return row is not None
+
 
 # --- РП ФОТО ---
 def get_random_rp_photo(command: str) -> Optional[str]:
@@ -544,77 +664,3 @@ def get_recruit_settings(peer_id: int) -> dict:
         cur.execute("SELECT role_level, is_open FROM recruit_settings WHERE peer_id=?", (peer_id,))
         rows = cur.fetchall()
         return {int(r["role_level"]): bool(r["is_open"]) for r in rows}
-
-
-def add_norm_photo(report_id: int, attachment: str) -> None:
-    with db_cursor(commit=True) as (_, cur):
-        cur.execute("INSERT INTO norm_photos (report_id, attachment) VALUES (?, ?)", (report_id, attachment))
-
-def get_norm_photos(report_id: int) -> list[str]:
-    with db_cursor() as (_, cur):
-        cur.execute("SELECT attachment FROM norm_photos WHERE report_id=?", (report_id,))
-        return [str(r["attachment"]) for r in cur.fetchall() if r["attachment"]]
-
-def get_admin_tags_stats(user_id: int, week_start: str) -> dict:
-    with db_cursor() as (_, cur):
-        cur.execute(
-            "SELECT tag_type, SUM(count) as c FROM admin_tags_stats "
-            "WHERE user_id=? AND date>=? GROUP BY tag_type",
-            (user_id, week_start),
-        )
-        rows = cur.fetchall()
-        return {str(r["tag_type"]): int(r["c"] or 0) for r in rows}
-
-def get_user_admin_chats(user_id: int) -> list[tuple[int, int]]:
-    """Список (peer_id, level) где у пользователя есть локальные права."""
-    with db_cursor() as (_, cur):
-        cur.execute(
-            "SELECT peer_id, level FROM admin_chat_rights WHERE user_id=? AND level>0",
-            (user_id,),
-        )
-        return [(int(r["peer_id"]), int(r["level"])) for r in cur.fetchall()]
-
-
-def create_internship_report(user_id: int, peer_id: int, text: str) -> int:
-    with db_cursor(commit=True) as (_, cur):
-        cur.execute(
-            "INSERT INTO internship_reports (user_id, peer_id, report_text, created_at) VALUES (?,?,?,?)",
-            (user_id, peer_id, text, datetime.now().isoformat()),
-        )
-        return cur.lastrowid or 0
-
-def get_internship_report(report_id: int):
-    with db_cursor() as (_, cur):
-        cur.execute(
-            "SELECT id, user_id, peer_id, report_text, status, reviewed_by, reviewed_at FROM internship_reports WHERE id=?",
-            (report_id,),
-        )
-        return cur.fetchone()
-
-def update_internship_status(report_id: int, status: str, reviewer_id: int):
-    with db_cursor(commit=True) as (_, cur):
-        cur.execute(
-            "UPDATE internship_reports SET status=?, reviewed_by=?, reviewed_at=? WHERE id=?",
-            (status, reviewer_id, datetime.now().isoformat(), report_id),
-        )
-
-
-def get_admin_appointed_at(peer_id: int, user_id: int) -> Optional[str]:
-    with db_cursor() as (_, cur):
-        try:
-            cur.execute(
-                "SELECT appointed_at FROM admin_chat_rights WHERE peer_id=? AND user_id=?",
-                (peer_id, user_id),
-            )
-            r = cur.fetchone()
-            return r["appointed_at"] if r and r["appointed_at"] else None
-        except Exception:
-            return None
-
-def ensure_admin_appointed_column():
-    """Мягкая миграция appointed_at для старых БД."""
-    with db_cursor(commit=True) as (_, cur):
-        try:
-            cur.execute("ALTER TABLE admin_chat_rights ADD COLUMN appointed_at TEXT")
-        except Exception:
-            pass

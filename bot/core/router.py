@@ -193,8 +193,10 @@ class Router:
             event=event,
         )
 
+        succeeded = False
         try:
             handler(ctx)
+            succeeded = True
         except Exception:
             logger.exception(
                 "Ошибка в команде %r (user=%s, peer=%s)",
@@ -209,6 +211,26 @@ class Router:
                 )
             except Exception:
                 pass
+        if succeeded:
+            task_kind = {
+                "баланс": "balance",
+                "магазин": "shop",
+                "активность": "activity",
+            }.get(cmd_name)
+            if cmd_name == "профиль":
+                try:
+                    from bot.utils.vk_helpers import parse_target_id
+                    target_id = parse_target_id(args) if args else None
+                    task_kind = "other_profile" if target_id and target_id != user_id else "profile"
+                except Exception:
+                    task_kind = "profile"
+            if task_kind:
+                try:
+                    from bot.services.task_service import event as task_event, notify_task_rewards
+                    awarded = task_event(user_id, task_kind, peer_id=peer_id)
+                    notify_task_rewards(vk, peer_id, user_id, awarded)
+                except Exception:
+                    logger.exception("Не удалось обновить прогресс задания")
         return True
 
     def dispatch_button(

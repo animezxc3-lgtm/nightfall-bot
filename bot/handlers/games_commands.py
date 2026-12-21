@@ -59,6 +59,12 @@ def cmd_transfer(ctx: CommandContext) -> None:
         send_message(ctx.vk, ctx.peer_id, "Недостаточно монет.")
         return
     db.update_coins(target, amount)
+    try:
+        from bot.services.task_service import event as task_event, notify_task_rewards
+        awarded = task_event(ctx.user_id, "transfer", amount=1, data={"transfer_amount": amount}, peer_id=ctx.peer_id)
+        notify_task_rewards(ctx.vk, ctx.peer_id, ctx.user_id, awarded)
+    except Exception:
+        pass
     from_name = get_display_name(ctx.user_id) or "пользователь"
     to_name = get_display_name(target) or "пользователь"
     send_message(
