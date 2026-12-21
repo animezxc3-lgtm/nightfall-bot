@@ -55,7 +55,10 @@ class Router:
         dm_prefixes: tuple[str, ...] | None = None,
     ):
         self.prefixes = prefixes
-        # Префиксы для личных сообщений (по умолчанию команды работают без префикса)
+        # В ЛС по умолчанию командам префикс не требуется.
+        # Ограничение «в ЛС только свои команды» задаётся списком ниже:
+        # если текст без префикса совпал с командой вне этого списка,
+        # она НЕ обрабатывается (обычное сообщение).
         self.dm_prefixes = dm_prefixes if dm_prefixes is not None else ("",)
         self._commands: dict[str, CommandHandler] = {}
         self._aliases: dict[str, str] = {}
