@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import json
+import random
 import logging
 
 from bot.core.router import router, CommandContext
@@ -131,7 +132,7 @@ def submit_isp(vk, user_id: int, photos=None) -> str:
     report_id = db.create_internship_report(user_id, peer_id or 0, text)
     args = {
         "peer_id": settings.control_chat,
-        "random_id": 0,
+        "random_id": random.randint(1, 2**31 - 1),
         "message": text,
         "keyboard": json.dumps(isp_review_keyboard(report_id), ensure_ascii=False),
         "disable_mentions": True,

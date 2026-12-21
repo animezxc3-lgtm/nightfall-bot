@@ -19,10 +19,15 @@ def send_message(
     keyboard: Optional[dict] = None,
     attachment: Optional[str] = None,
     disable_mentions: bool = True,
-    random_id: int = 0,
+    random_id: Optional[int] = None,
 ) -> Optional[int]:
     """Безопасная отправка сообщения. Возвращает message_id или None."""
     import json
+    import random as _random
+
+    if random_id is None:
+        # Случайный random_id защищает от ошибки 14 (duplicate sent)
+        random_id = _random.randint(1, 2**31 - 1)
 
     args: dict[str, Any] = {
         "peer_id": peer_id,

@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import json
+import random
 import logging
 from datetime import datetime, timedelta
 
@@ -182,7 +183,7 @@ def submit_report(vk, user_id: int, photos: list[str] | None = None) -> str:
     kb = norm_review_keyboard(report_id)
     args = {
         "peer_id": settings.control_chat,
-        "random_id": 0,
+        "random_id": random.randint(1, 2**31 - 1),
         "message": text,
         "keyboard": json.dumps(kb, ensure_ascii=False),
         "disable_mentions": True,
@@ -194,7 +195,7 @@ def submit_report(vk, user_id: int, photos: list[str] | None = None) -> str:
         if len(photos) > 10:
             vk.messages.send(
                 peer_id=settings.control_chat,
-                random_id=0,
+                random_id=random.randint(1, 2**31 - 1),
                 message="Остальные фото:",
                 attachment=",".join(photos[10:]),
                 disable_mentions=True,

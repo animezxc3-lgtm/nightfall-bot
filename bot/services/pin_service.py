@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import logging
+import random
 import re
 from typing import Any, Optional
 
@@ -235,7 +236,7 @@ def send_new_pin(vk: Any, peer_id: int, text: str) -> tuple[Optional[int], Optio
     try:
         mid = vk.messages.send(
             peer_id=peer_id,
-            random_id=0,
+            random_id=random.randint(1, 2**31 - 1),
             message=text,
             disable_mentions=0,
         )
