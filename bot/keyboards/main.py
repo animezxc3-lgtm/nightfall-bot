@@ -63,3 +63,49 @@ def application_role_select_keyboard(peer_id: int) -> dict:
         [_btn("🎯 Рекрутер", "app_role_select", peer_id=peer_id, role=3)],
         [_btn("📱 Админ", "app_role_select", peer_id=peer_id, role=4)]
     ]}
+
+# VK inline-лимит: максимум 6 рядов и не более 10 кнопок суммарно.
+SHOP_PAGE_SIZE = 6  # 3 ряда × 2 + навигация (до 2) + "К категориям" (1) = 9 кнопок, 5 рядов
+
+def shop_categories_keyboard() -> dict:
+    """Кнопки выбора категории магазина."""
+    return {"inline": True, "buttons": [
+        [_btn("🏠 Жильё", "shop_cat", category="housing")],
+        [_btn("🚗 Автомобили", "shop_cat", category="car")],
+        [_btn("📱 Телефоны", "shop_cat", category="phone")],
+    ]}
+
+def shop_items_keyboard(category: str, items: list[tuple[str, int, str]], page: int = 0) -> dict:
+    """
+    Постраничные кнопки предметов категории.
+    items — список (name, price, emoji).
+    Укладывается в inline-лимит VK: ≤6 рядов, ≤10 кнопок.
+    """
+    total = len(items)
+    total_pages = max(1, (total + SHOP_PAGE_SIZE - 1) // SHOP_PAGE_SIZE)
+    page = max(0, min(page, total_pages - 1))
+    start = page * SHOP_PAGE_SIZE
+    chunk = items[start:start + SHOP_PAGE_SIZE]
+
+    buttons: list[list[dict]] = []
+    row: list[dict] = []
+    for offset, (name, price, emoji) in enumerate(chunk):
+        idx = start + offset + 1
+        label = f"{emoji} {name} — {price:,}".replace(",", " ") + " 🪙"
+        row.append(_btn(label, "shop_buy", category=category, index=idx, page=page))
+        if len(row) == 2:
+            buttons.append(row)
+            row = []
+    if row:
+        buttons.append(row)
+
+    nav_row: list[dict] = []
+    if page > 0:
+        nav_row.append(_btn("⬅️ Пред.", "shop_page", category=category, page=page - 1))
+    if page < total_pages - 1:
+        nav_row.append(_btn("След. ➡️", "shop_page", category=category, page=page + 1))
+    if nav_row:
+        buttons.append(nav_row)
+
+    buttons.append([_btn("⬅️ К категориям", "shop_back")])
+    return {"inline": True, "buttons": buttons}
