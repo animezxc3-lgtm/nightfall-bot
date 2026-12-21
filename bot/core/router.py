@@ -59,6 +59,7 @@ class Router:
         self.dm_prefixes = dm_prefixes if dm_prefixes is not None else ("",)
         self._commands: dict[str, CommandHandler] = {}
         self._aliases: dict[str, str] = {}
+        self._dm_only: set[str] = set()
         self._button_handlers: dict[str, CommandHandler] = {}
 
     # ------------------------------------------------------------------
@@ -72,12 +73,14 @@ class Router:
         aliases: Optional[list[str]] = None,
         admin_level: int = 0,
         creator_only: bool = False,
+        dm_only: bool = False,
     ) -> Callable[[CommandHandler], CommandHandler]:
         """
         Декоратор регистрации команды.
 
         admin_level — минимальный уровень админки (0 = все)
         creator_only — только создатель
+        dm_only — команда доступна только в ЛС бота
         """
         def decorator(func: CommandHandler) -> CommandHandler:
             key = name.lower().strip()
@@ -88,9 +91,14 @@ class Router:
             # Метаданные для middleware
             func._admin_level = admin_level  # type: ignore[attr-defined]
             func._creator_only = creator_only  # type: ignore[attr-defined]
+            if dm_only:
+                self._dm_only.add(key)
 
             for alias in aliases or []:
-                self._aliases[alias.lower().strip()] = key
+                alias_key = alias.lower().strip()
+                self._aliases[alias_key] = key
+                if dm_only:
+                    self._dm_only.add(alias_key)
             return func
         return decorator
 
@@ -127,34 +135,52 @@ class Router:
         Возвращает (command, args) или (None, "") если это не команда.
         Поддерживает многословные команды (самый длинный матч).
 
-        В беседах команды распознаются только с префиксом (например «лл»).
-        В ЛС дополнительно поддерживаются dm_prefixes — по умолчанию команды
-        работают и без префикса («меню», «заявка» и т.д.).
+        В беседе команды распознаются только с префиксом (например «лл»),
+        чтобы не перехватывать обычное общение.
+        В ЛС доступны ВСЕ зарегистрированные команды без префикса
+        («меню», «заявка», «профиль», «сдать исп», «отчет» и т.д.),
+        а также с префиксом «лл». Обычный текст, начинающийся не с
+        известной команды, командой не считается.
         """
         if not text:
             return None, ""
 
         stripped = text.strip()
         lowered = stripped.lower()
-        prefixes = self.prefixes if is_chat else tuple(self.prefixes) + tuple(self.dm_prefixes)
-        for prefix in prefixes:
-            p = prefix.lower()
-            if not lowered.startswith(p):
-                continue
-            rest = stripped[len(prefix):].strip()
-            if not rest:
-                return None, ""
-            known = self._match_known(rest)
-            if known:
-                return known
-            if p:
-                # Префикс есть, но команда неизвестна — fallback на первое слово
+
+        if is_chat:
+            # Беседа: строго с префиксом
+            for prefix in self.prefixes:
+                p = prefix.lower()
+                if not lowered.startswith(p):
+                    continue
+                rest = stripped[len(prefix):].strip()
+                if not rest:
+                    return None, ""
+                known = self._match_known(rest)
+                if known:
+                    return known
                 parts = rest.split(maxsplit=1)
-                cmd = parts[0].lower()
-                args = parts[1] if len(parts) > 1 else ""
-                return cmd, args
-            # ЛС без префикса: обычный текст, а не команда
+                return parts[0].lower(), (parts[1] if len(parts) > 1 else "")
             return None, ""
+
+        # ЛС: сначала пробуем с префиксом («лл ...»)
+        for prefix in self.prefixes:
+            p = prefix.lower()
+            if lowered.startswith(p):
+                rest = stripped[len(prefix):].strip()
+                if not rest:
+                    return None, ""
+                known = self._match_known(rest)
+                if known:
+                    return known
+                parts = rest.split(maxsplit=1)
+                return parts[0].lower(), (parts[1] if len(parts) > 1 else "")
+
+        # ЛС без префикса: любая известная команда
+        known = self._match_known(stripped)
+        if known:
+            return known
         return None, ""
 
     def resolve(self, raw_command: str) -> Optional[CommandHandler]:
@@ -199,6 +225,20 @@ class Router:
                 except Exception:
                     pass
             return False
+
+        # Команды, доступные только в ЛС (заявка, сдать исп, отчет и т.д.)
+        resolved_key = cmd_name if cmd_name in self._commands else self._aliases.get(cmd_name, cmd_name)
+        if resolved_key in self._dm_only and peer_id > 2_000_000_000:
+            try:
+                vk.messages.send(
+                    peer_id=peer_id,
+                    random_id=_rnd_id(),
+                    message="⛔ Эта команда доступна только в личных сообщениях бота.",
+                    disable_mentions=True,
+                )
+            except Exception:
+                pass
+            return True
 
         # Проверка прав доступа
         admin_level = getattr(handler, "_admin_level", 0)
