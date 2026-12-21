@@ -89,7 +89,7 @@ def build_isp_text(vk, user_id: int, peer_id) -> str:
 
     chat_name = _chat_title(vk, peer_id) if peer_id else "—"
     reviewers = get_isp_reviewers(user_id, peer_id)
-    rev_links = ", ".join(_user_link(vk, r) for r in sorted(reviewers)) or "—"
+    rev_links = ", ".join(_user_link(r) for r in sorted(reviewers)) or "—"
     join = "—"
     role_since = "—"
     if peer_id:
@@ -109,7 +109,7 @@ def build_isp_text(vk, user_id: int, peer_id) -> str:
 
     lines = [
         "📋 ИСПЫТАТЕЛЬНЫЙ ОТЧЁТ (стажёр)",
-        f"От: {_user_link(vk, user_id)}",
+        f"От: {_user_link(user_id)}",
         f"Беседа: {chat_name}",
         f"В беседе с: {join}",
         f"Стажёр с: {role_since}",
@@ -228,7 +228,7 @@ def _finalize_isp(ctx: CommandContext, status: str):
         return
 
     db.update_internship_status(report_id, status, ctx.user_id)
-    admin_link = _user_link(ctx.vk, ctx.user_id)
+    admin_link = _user_link(ctx.user_id)
 
     if status == "accepted":
         promote_peer = peer_id or _intern_chat(author_id)

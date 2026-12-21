@@ -664,3 +664,66 @@ def get_recruit_settings(peer_id: int) -> dict:
         cur.execute("SELECT role_level, is_open FROM recruit_settings WHERE peer_id=?", (peer_id,))
         rows = cur.fetchall()
         return {int(r["role_level"]): bool(r["is_open"]) for r in rows}
+
+# --- Стажёрские отчёты (испытательный срок) ---
+def create_internship_report(user_id: int, peer_id: int, report_text: str) -> int:
+    with db_cursor(commit=True) as (_, cur):
+        cur.execute(
+            "CREATE TABLE IF NOT EXISTS internship_reports ("
+            "id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, peer_id INTEGER, "
+            "report_text TEXT, status TEXT DEFAULT 'pending', created_at TEXT, "
+            "reviewed_by INTEGER, reviewed_at TEXT)"
+        )
+        cur.execute(
+            "INSERT INTO internship_reports (user_id, peer_id, report_text, created_at) VALUES (?, ?, ?, ?)",
+            (user_id, peer_id, report_text, datetime.now().isoformat(timespec="seconds")),
+        )
+        return cur.lastrowid or 0
+
+
+def get_internship_report(report_id: int) -> Optional[sqlite3.Row]:
+    with db_cursor() as (_, cur):
+        try:
+            cur.execute(
+                "SELECT id, user_id, peer_id, report_text, status FROM internship_reports WHERE id=?",
+                (report_id,),
+            )
+            return cur.fetchone()
+        except sqlite3.OperationalError:
+            return None
+
+
+def update_internship_status(report_id: int, status: str, reviewer_id: int):
+    with db_cursor(commit=True) as (_, cur):
+        cur.execute(
+            "UPDATE internship_reports SET status=?, reviewed_by=?, reviewed_at=? WHERE id=?",
+            (status, reviewer_id, datetime.now().isoformat(timespec="seconds"), report_id),
+        )
+
+
+def get_user_admin_chats(user_id: int) -> list[tuple[int, int]]:
+    """Возвращает список (peer_id, level) локальных ролей пользователя."""
+    with db_cursor() as (_, cur):
+        cur.execute(
+            "SELECT peer_id, level FROM admin_chat_rights WHERE user_id=? AND level>0",
+            (user_id,),
+        )
+        return [(int(r["peer_id"]), int(r["level"])) for r in cur.fetchall()]
+
+
+def get_admin_appointed_at(peer_id: int, user_id: int) -> Optional[str]:
+    """Дата назначения локальной роли (если таблица/колонка есть)."""
+    with db_cursor() as (_, cur):
+        try:
+            exists = cur.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='admin_appointments'"
+            ).fetchone()
+            if not exists:
+                return None
+            row = cur.execute(
+                "SELECT appointed_at FROM admin_appointments WHERE peer_id=? AND user_id=?",
+                (peer_id, user_id),
+            ).fetchone()
+            return str(row["appointed_at"]) if row and row["appointed_at"] else None
+        except sqlite3.OperationalError:
+            return None
