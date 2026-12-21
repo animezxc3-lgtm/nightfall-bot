@@ -47,28 +47,18 @@ class CommandContext:
 
 CommandHandler = Callable[[CommandContext], Any]
 
-# Команды (и их алиасы), которые в ЛС бота работают БЕЗ префикса «лл».
-# Все остальные команды в ЛС доступны только с префиксом («лл меню» и т.д.).
-DM_ALLOWED_COMMANDS: set[str] = {
-    "заявка",
-    "сдать исп",
-    "отчет",
-    "отчёт",
-}
-
 
 class Router:
     def __init__(
         self,
         prefixes: tuple[str, ...] = ("лл",),
-        dm_allowed: set[str] | None = None,
+        dm_prefixes: tuple[str, ...] | None = None,
     ):
         self.prefixes = prefixes
-        # Разрешённые команды для ЛС без префикса
-        self.dm_allowed = DM_ALLOWED_COMMANDS if dm_allowed is None else dm_allowed
+        # Префиксы для личных сообщений (по умолчанию команды работают без префикса)
+        self.dm_prefixes = dm_prefixes if dm_prefixes is not None else ("",)
         self._commands: dict[str, CommandHandler] = {}
         self._aliases: dict[str, str] = {}
-        self._dm_only: set[str] = set()
         self._button_handlers: dict[str, CommandHandler] = {}
 
     # ------------------------------------------------------------------
@@ -82,14 +72,12 @@ class Router:
         aliases: Optional[list[str]] = None,
         admin_level: int = 0,
         creator_only: bool = False,
-        dm_only: bool = False,
     ) -> Callable[[CommandHandler], CommandHandler]:
         """
         Декоратор регистрации команды.
 
         admin_level — минимальный уровень админки (0 = все)
         creator_only — только создатель
-        dm_only — команда доступна только в ЛС бота
         """
         def decorator(func: CommandHandler) -> CommandHandler:
             key = name.lower().strip()
@@ -100,14 +88,9 @@ class Router:
             # Метаданные для middleware
             func._admin_level = admin_level  # type: ignore[attr-defined]
             func._creator_only = creator_only  # type: ignore[attr-defined]
-            if dm_only:
-                self._dm_only.add(key)
 
             for alias in aliases or []:
-                alias_key = alias.lower().strip()
-                self._aliases[alias_key] = key
-                if dm_only:
-                    self._dm_only.add(alias_key)
+                self._aliases[alias.lower().strip()] = key
             return func
         return decorator
 
@@ -144,20 +127,17 @@ class Router:
         Возвращает (command, args) или (None, "") если это не команда.
         Поддерживает многословные команды (самый длинный матч).
 
-        В беседе команды распознаются только с префиксом (например «лл»),
-        чтобы не перехватывать обычное общение.
-        В ЛС бота без префикса работают ТОЛЬКО разрешённые команды:
-        «заявка», «сдать исп», «отчет» (см. DM_ALLOWED_COMMANDS).
-        Остальные команды в ЛС — только с префиксом «лл».
+        В беседах команды распознаются только с префиксом (например «лл»).
+        В ЛС дополнительно поддерживаются dm_prefixes — по умолчанию команды
+        работают и без префикса («меню», «заявка» и т.д.).
         """
         if not text:
             return None, ""
 
         stripped = text.strip()
         lowered = stripped.lower()
-
-        # --- Префиксная ветка (одинакова для беседы и ЛС) ---
-        for prefix in self.prefixes:
+        prefixes = self.prefixes if is_chat else tuple(self.prefixes) + tuple(self.dm_prefixes)
+        for prefix in prefixes:
             p = prefix.lower()
             if not lowered.startswith(p):
                 continue
@@ -167,20 +147,14 @@ class Router:
             known = self._match_known(rest)
             if known:
                 return known
-            parts = rest.split(maxsplit=1)
-            return parts[0].lower(), (parts[1] if len(parts) > 1 else "")
-
-        if is_chat:
-            # Беседа: строго с префиксом
+            if p:
+                # Префикс есть, но команда неизвестна — fallback на первое слово
+                parts = rest.split(maxsplit=1)
+                cmd = parts[0].lower()
+                args = parts[1] if len(parts) > 1 else ""
+                return cmd, args
+            # ЛС без префикса: обычный текст, а не команда
             return None, ""
-
-        # ЛС без префикса: только разрешённые команды
-        known = self._match_known(stripped)
-        if known:
-            key = known[0]
-            resolved = self._aliases.get(key, key)
-            if resolved in self.dm_allowed or key in self.dm_allowed:
-                return known
         return None, ""
 
     def resolve(self, raw_command: str) -> Optional[CommandHandler]:
@@ -210,49 +184,21 @@ class Router:
         handler = self.resolve(cmd_name)
         if handler is None:
             # В ЛС подсказываем, что команда неизвестна (в беседе — молчим,
-            # чтобы не мешать обычному общению).
-            # Если это известная команда, но без префикса в ЛС — подсказываем
-            # про префикс «лл» (в ЛС без префикса работают только
-            # «заявка», «сдать исп», «отчет»).
-            is_chat = peer_id > 2_000_000_000
-            if not is_chat:
+            # чтобы не мешать обычному общению)
+            if peer_id < 2_000_000_000:
                 try:
-                    if self._match_known(text.strip()) is not None:
-                        hint = (
-                            f"Команда «{cmd_name}» в личных сообщениях доступна "
-                            f"только с префиксом: «лл {cmd_name} {args}».".strip()
-                            + "\n\n"
-                            "Без префикса в ЛС работают: заявка, сдать исп, отчет."
-                        )
-                    else:
-                        hint = (
-                            f"Неизвестная команда: {cmd_name}.\n"
-                            "Напиши «лл меню» или «лл помощь», чтобы увидеть список команд.\n\n"
-                            "Без префикса в ЛС работают: заявка, сдать исп, отчет."
-                        )
                     vk.messages.send(
                         peer_id=peer_id,
                         random_id=_rnd_id(),
-                        message=hint,
+                        message=(
+                            f"Неизвестная команда: {cmd_name}.\n"
+                            "Напиши «меню» или «помощь», чтобы увидеть список команд."
+                        ),
                         disable_mentions=True,
                     )
                 except Exception:
                     pass
             return False
-
-        # Команды, доступные только в ЛС (заявка, сдать исп, отчет и т.д.)
-        resolved_key = cmd_name if cmd_name in self._commands else self._aliases.get(cmd_name, cmd_name)
-        if resolved_key in self._dm_only and peer_id > 2_000_000_000:
-            try:
-                vk.messages.send(
-                    peer_id=peer_id,
-                    random_id=_rnd_id(),
-                    message="⛔ Эта команда доступна только в личных сообщениях бота.",
-                    disable_mentions=True,
-                )
-            except Exception:
-                pass
-            return True
 
         # Проверка прав доступа
         admin_level = getattr(handler, "_admin_level", 0)
