@@ -50,26 +50,47 @@ def edit_message(
     *,
     keyboard: Optional[dict] = None,
     attachment: Optional[str] = None,
+    message_id: Optional[int] = None,
 ) -> bool:
+    """
+    Редактирование сообщения.
+    VK принимает ТОЛЬКО ОДИН из параметров: message_id или conversation_message_id (cmid).
+    Приоритет — message_id, если передан; иначе cmid.
+    """
     import json
 
-    args: dict[str, Any] = {
+    base_args: dict[str, Any] = {
         "peer_id": peer_id,
-        "conversation_message_id": conversation_message_id,
         "message": message,
         "disable_mentions": True,
     }
     if keyboard is not None:
-        args["keyboard"] = json.dumps(keyboard, ensure_ascii=False, separators=(",", ":"))
+        base_args["keyboard"] = json.dumps(keyboard, ensure_ascii=False, separators=(",", ":"))
     if attachment:
-        args["attachment"] = attachment
+        base_args["attachment"] = attachment
 
-    try:
-        vk.messages.edit(**args)
-        return True
-    except Exception as exc:
-        logger.debug("Не удалось отредактировать сообщение: %s", exc)
-        return False
+    # Попытка 1: по message_id (глобальный)
+    if message_id is not None:
+        try:
+            vk.messages.edit(message_id=int(message_id), **base_args)
+            return True
+        except Exception as exc:
+            logger.debug("edit по message_id=%s не удался: %s", message_id, exc)
+
+    # Попытка 2: по conversation_message_id
+    if conversation_message_id is not None:
+        try:
+            vk.messages.edit(
+                conversation_message_id=int(conversation_message_id),
+                **base_args,
+            )
+            return True
+        except Exception as exc:
+            logger.debug(
+                "edit по cmid=%s не удался: %s", conversation_message_id, exc
+            )
+
+    return False
 
 
 def user_mention(user_id: int, name: str = "пользователь") -> str:
