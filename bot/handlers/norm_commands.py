@@ -2,14 +2,11 @@ from datetime import datetime, timedelta, date
 from bot.core.router import router, CommandContext
 from bot.core import database as db
 from bot.core.config import settings
-from bot.utils.vk_helpers import send_message, user_mention, edit_message, get_user_name
+from bot.utils.vk_helpers import send_message, user_mention, edit_message
 from bot.keyboards import norm_review_keyboard
 
 
-# ─── Вспомогательные функции (используются также в internship_commands) ───
-
 def _display_level(user_id: int, peer_id: int | None = None) -> str:
-    """Человекочитаемый уровень прав пользователя."""
     from bot.services.admin_service import AdminService
     names = {
         1: "Стажёр",
@@ -27,14 +24,15 @@ def _display_level(user_id: int, peer_id: int | None = None) -> str:
 
 
 def _user_link(user_id: int) -> str:
-    """Упоминание пользователя (без обращения к VK API)."""
-    from bot.services.relationship_service import get_display_name
-    name = get_display_name(user_id) or f"id{user_id}"
+    try:
+        from bot.services.relationship_service import get_display_name
+        name = get_display_name(user_id) or f"id{user_id}"
+    except Exception:
+        name = f"id{user_id}"
     return user_mention(user_id, name)
 
 
 def _chat_title(vk, peer_id: int) -> str:
-    """Название беседы через VK API (с fallback)."""
     try:
         items = vk.messages.getConversationsById(peer_ids=peer_id).get("items", [])
         if items:
@@ -47,18 +45,12 @@ def _chat_title(vk, peer_id: int) -> str:
 
 
 def _week_start() -> str:
-    """Дата понедельника текущей недели в ISO-формате."""
     today = date.today()
     return (today - timedelta(days=today.weekday())).isoformat()
 
 
 def _extract_photos_from_message(msg) -> list[str]:
-    """Достаёт attachment-строки фото из сообщения VK (dict или объект)."""
-    attachments = None
-    if isinstance(msg, dict):
-        attachments = msg.get("attachments")
-    else:
-        attachments = getattr(msg, "attachments", None)
+    attachments = msg.get("attachments") if isinstance(msg, dict) else getattr(msg, "attachments", None)
     if not attachments:
         return []
     result: list[str] = []
@@ -78,8 +70,6 @@ def _extract_photos_from_message(msg) -> list[str]:
             continue
     return result
 
-
-# ─── Команды отчёта ───
 
 @router.command("отчет")
 def cmd_report(ctx: CommandContext):
