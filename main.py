@@ -1,4 +1,4 @@
-import json
+﻿import json
 import logging
 import re
 import sys
@@ -26,15 +26,13 @@ from bot.core.database import (
     mark_coin_grant_chat_scanned,
 )
 from bot.core.logging_setup import setup_logging
-from bot.core.router import router
+from bot.core.router import router, CommandContext
 from bot.utils.vk_helpers import get_user_name, send_message, user_mention
 import bot.handlers  # noqa: F401 — регистрация команд
 
 logger = logging.getLogger("main")
 _processed = set()
 MAX_PROCESSED = 2000
-
-
 
 
 def grant_starting_coins_to_chat_members(vk, peer_id: int) -> None:
@@ -59,6 +57,7 @@ def grant_starting_coins_to_chat_members(vk, peer_id: int) -> None:
         mark_coin_grant_chat_scanned(peer_id)
     except Exception:
         logger.exception("Не удалось начислить стартовые монеты в беседе %s", peer_id)
+
 
 def send_welcome(vk, peer_id: int, user_id: int) -> None:
     """Приветствие при входе в беседу."""
@@ -87,6 +86,21 @@ def send_welcome(vk, peer_id: int, user_id: int) -> None:
         logger.warning("Приветствие %s: %s", peer_id, e)
 
 
+def _make_ctx(user_id: int, peer_id: int, text: str, vk, event=None, payload: dict | None = None) -> CommandContext:
+    return CommandContext(
+        user_id=user_id,
+        peer_id=peer_id,
+        text=text,
+        command="",
+        args="",
+        args_list=[],
+        vk=vk,
+        is_chat=peer_id > 2_000_000_000,
+        event=event,
+        payload=payload or {},
+    )
+
+
 def main():
     setup_logging()
     migrate_database()
@@ -95,6 +109,9 @@ def main():
     vk_session = vk_api.VkApi(token=settings.token)
     vk = vk_session.get_api()
     lp = VkBotLongPoll(vk_session, settings.group_id)
+
+    logger.info("Зарегистрировано команд: %s", len(router.list_commands()))
+
     try:
         from bot.services.admin_service import repair_legacy_local_role_peer_ids
         moved = repair_legacy_local_role_peer_ids(vk)
@@ -144,6 +161,7 @@ def main():
                         vk,
                         payload,
                         conversation_message_id=int(cmid) if cmid else None,
+                        event=event,
                     )
                 continue
 
@@ -192,6 +210,12 @@ def main():
             if uid <= 0 or is_banned(uid):
                 continue
 
+            is_dm = peer <= 2_000_000_000
+            logger.info(
+                "Входящее: uid=%s peer=%s dm=%s text=%r",
+                uid, peer, is_dm, text[:80],
+            )
+
             if not user_exists(uid):
                 create_user(uid, get_user_name(vk, uid))
 
@@ -207,15 +231,19 @@ def main():
                     logger.exception("Не удалось обновить задания за сообщение")
 
             if text:
-                router.dispatch_text(text, uid, peer, vk, event)
-                if peer <= 2_000_000_000 and not text.lower().startswith("лл"):
+                handled = router.dispatch_text(text, uid, peer, vk, event)
+                logger.info("dispatch_text handled=%s text=%r", handled, text[:80])
+
+                if is_dm and not handled and not text.lower().startswith("лл"):
                     try:
                         from bot.handlers.application_commands import handle_application_dm
-                        if handle_application_dm(type("DMContext", (), {"user_id": uid, "peer_id": peer, "text": text, "vk": vk})()):
+                        ctx = _make_ctx(uid, peer, text, vk, event=event)
+                        if handle_application_dm(ctx):
                             continue
                     except Exception:
                         logger.exception("Ошибка обработки ответа на заявку")
-                if peer > 2_000_000_000 and not text.lower().startswith("лл"):
+
+                if not is_dm and not text.lower().startswith("лл"):
                     try:
                         from bot.services.reaction_service import maybe_react
                         maybe_react(text, peer, vk)
